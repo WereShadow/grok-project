@@ -1,0 +1,41 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: lwe-config
+  namespace: lwe-platform
+  labels:
+    app.kubernetes.io/name: legacy-wisdom-engine
+    app.kubernetes.io/part-of: lwe-platform
+    app.kubernetes.io/managed-by: kubectl
+  annotations:
+    kubernetes.io/description: "Non-sensitive configuration for LWE platform"
+data:
+  # Application settings
+  environment: "production"
+  log-level: "info"
+  backend-workers: "4"
+
+  # Frontend
+  api-url: "https://api.lwe.example.com"
+  frontend-url: "https://lwe.example.com"
+
+  # CORS
+  allowed-origins: "https://lwe.example.com"
+
+  # Database endpoints (non-sensitive)
+  postgres-db: "lwe_db"
+  neo4j-uri: "bolt://neo4j:7687"
+  weaviate-url: "http://weaviate:8080"
+
+  # Feature flags
+  feature-analytics: "true"
+  feature-graph-explorer: "true"
+  feature-search: "true"
+
+  # Rate limiting
+  rate-limit-requests: "100"
+  rate-limit-window: "60"
+
+  # Pagination defaults
+  default-page-size: "20"
+  max-page-size: "100"

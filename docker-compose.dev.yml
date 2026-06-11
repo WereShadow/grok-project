@@ -1,0 +1,113 @@
+version: "3.9"
+
+# ─────────────────────────────────────────────────────────
+# Development overrides
+# Usage: docker compose -f docker-compose.yml -f docker-compose.dev.yml up
+# ─────────────────────────────────────────────────────────
+
+services:
+  # ─────────────────────────────────────────────
+  # Frontend – Dev mode with hot reload
+  # ─────────────────────────────────────────────
+  frontend:
+    build:
+      target: development
+      args:
+        NODE_ENV: development
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+      - /app/.next
+    environment:
+      - NODE_ENV=development
+      - NEXT_PUBLIC_API_URL=http://localhost:8000
+      - WATCHPACK_POLLING=true
+    command: ["npm", "run", "dev"]
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: "1.00"
+
+  # ─────────────────────────────────────────────
+  # Backend – Dev mode with hot reload
+  # ─────────────────────────────────────────────
+  backend:
+    build:
+      target: development
+      args:
+        PYTHON_VERSION: "3.12"
+    volumes:
+      - ./backend:/app
+      - /app/__pycache__
+      - /app/.pytest_cache
+    environment:
+      - ENVIRONMENT=development
+      - DEBUG=true
+      - LOG_LEVEL=debug
+      - ALLOWED_ORIGINS=http://localhost:3000,http://127.0.0.1:3000
+    command: >
+      uvicorn app.main:app
+        --host 0.0.0.0
+        --port 8000
+        --reload
+        --reload-dir /app
+        --log-level debug
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: "1.00"
+
+  # ─────────────────────────────────────────────
+  # PostgreSQL – Exposed for local tools
+  # ─────────────────────────────────────────────
+  postgres:
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+    command: >
+      postgres
+        -c shared_buffers=128MB
+        -c log_statement=all
+        -c log_min_duration_statement=0
+        -c max_connections=50
+
+  # ─────────────────────────────────────────────
+  # Neo4j – Exposed for Neo4j Browser
+  # ─────────────────────────────────────────────
+  neo4j:
+    ports:
+      - "7474:7474"
+      - "7687:7687"
+    environment:
+      NEO4J_server_memory_heap_initial__size: 256m
+      NEO4J_server_memory_heap_max__size: 512m
+      NEO4J_server_memory_pagecache_size: 256m
+
+  # ─────────────────────────────────────────────
+  # Redis – Exposed for redis-cli / RedisInsight
+  # ─────────────────────────────────────────────
+  redis:
+    ports:
+      - "6379:6379"
+    command: >
+      redis-server
+        --requirepass ${REDIS_PASSWORD:-changeme}
+        --appendonly yes
+        --maxmemory 128mb
+        --maxmemory-policy allkeys-lru
+        --loglevel verbose
+
+  # ─────────────────────────────────────────────
+  # Weaviate – Exposed for local queries
+  # ─────────────────────────────────────────────
+  weaviate:
+    ports:
+      - "8080:8080"
+      - "50051:50051"
+    environment:
+      AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED: "true"
+      AUTHENTICATION_APIKEY_ENABLED: "false"
+      LOG_LEVEL: debug

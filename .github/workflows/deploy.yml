@@ -1,0 +1,336 @@
+name: CD Pipeline
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  id-token: write
+  packages: write
+
+env:
+  REGISTRY_GHCR: ghcr.io
+  REGISTRY_ECR: ${{ vars.AWS_ACCOUNT_ID }}.dkr.ecr.${{ vars.AWS_REGION }}.amazonaws.com
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  EKS_CLUSTER_STAGING: lwe-staging
+  EKS_CLUSTER_PRODUCTION: lwe-production
+  K8S_NAMESPACE: lwe-platform
+
+jobs:
+  # ─────────────────────────────────────────────
+  # Validate Release Tag
+  # ─────────────────────────────────────────────
+  validate:
+    name: Validate Release
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      is-prerelease: ${{ steps.version.outputs.is-prerelease }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Extract version
+        id: version
+        run: |
+          VERSION=${GITHUB_REF#refs/tags/v}
+          echo "version=${VERSION}" >> $GITHUB_OUTPUT
+          if [[ "$VERSION" == *"-"* ]]; then
+            echo "is-prerelease=true" >> $GITHUB_OUTPUT
+          else
+            echo "is-prerelease=false" >> $GITHUB_OUTPUT
+          fi
+          echo "Release version: ${VERSION}"
+
+  # ─────────────────────────────────────────────
+  # Build & Push Docker Images
+  # ─────────────────────────────────────────────
+  build-and-push:
+    name: Build & Push (${{ matrix.component }})
+    runs-on: ubuntu-latest
+    needs: validate
+    strategy:
+      matrix:
+        component: [frontend, backend]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # GHCR Authentication
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY_GHCR }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # AWS OIDC Authentication
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: lwe-cd-${{ matrix.component }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # Build metadata
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: |
+            ${{ env.REGISTRY_GHCR }}/${{ github.repository }}/${{ matrix.component }}
+            ${{ env.REGISTRY_ECR }}/lwe-${{ matrix.component }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=sha,prefix=,format=short
+            type=raw,value=latest,enable=${{ github.ref == format('refs/tags/v{0}', needs.validate.outputs.version) }}
+
+      # Build and push
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./${{ matrix.component }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            BUILD_VERSION=${{ needs.validate.outputs.version }}
+            BUILD_COMMIT=${{ github.sha }}
+            BUILD_DATE=${{ github.event.head_commit.timestamp }}
+          platforms: linux/amd64,linux/arm64
+          provenance: true
+          sbom: true
+
+      # Verify image
+      - name: Verify pushed image
+        run: |
+          docker pull ${{ env.REGISTRY_GHCR }}/${{ github.repository }}/${{ matrix.component }}:${{ needs.validate.outputs.version }}
+          docker inspect ${{ env.REGISTRY_GHCR }}/${{ github.repository }}/${{ matrix.component }}:${{ needs.validate.outputs.version }}
+
+  # ─────────────────────────────────────────────
+  # Deploy to Staging
+  # ─────────────────────────────────────────────
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: [validate, build-and-push]
+    environment:
+      name: staging
+      url: https://staging.lwe.example.com
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: lwe-deploy-staging
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig
+        run: |
+          aws eks update-kubeconfig \
+            --name ${{ env.EKS_CLUSTER_STAGING }} \
+            --region ${{ env.AWS_REGION }}
+
+      - name: Deploy to staging
+        run: |
+          VERSION=${{ needs.validate.outputs.version }}
+
+          # Apply K8s manifests
+          kubectl apply -f k8s/namespace.yml
+          kubectl apply -f k8s/configmap.yml
+          kubectl apply -f k8s/
+
+          # Update image tags
+          kubectl set image deployment/frontend \
+            frontend=${{ env.REGISTRY_ECR }}/lwe-frontend:${VERSION} \
+            -n ${{ env.K8S_NAMESPACE }}
+
+          kubectl set image deployment/backend \
+            backend=${{ env.REGISTRY_ECR }}/lwe-backend:${VERSION} \
+            -n ${{ env.K8S_NAMESPACE }}
+
+          # Wait for rollouts
+          kubectl rollout status deployment/frontend \
+            -n ${{ env.K8S_NAMESPACE }} --timeout=300s
+
+          kubectl rollout status deployment/backend \
+            -n ${{ env.K8S_NAMESPACE }} --timeout=300s
+
+      - name: Run smoke tests
+        run: |
+          STAGING_URL="https://staging.lwe.example.com"
+          API_URL="https://api-staging.lwe.example.com"
+
+          echo "Testing frontend..."
+          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "${STAGING_URL}" --max-time 30)
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "Frontend health check failed with HTTP ${HTTP_CODE}"
+            exit 1
+          fi
+
+          echo "Testing backend health..."
+          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "${API_URL}/health" --max-time 30)
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "Backend health check failed with HTTP ${HTTP_CODE}"
+            exit 1
+          fi
+
+          echo "All smoke tests passed!"
+
+      - name: Notify staging deployment
+        if: always()
+        uses: slackapi/slack-github-action@v2.0.0
+        with:
+          webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
+          webhook-type: incoming-webhook
+          payload: |
+            {
+              "text": "Staging Deployment: ${{ job.status }}",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*LWE Staging Deployment*\n*Version:* v${{ needs.validate.outputs.version }}\n*Status:* ${{ job.status }}\n*Actor:* ${{ github.actor }}"
+                  }
+                }
+              ]
+            }
+
+  # ─────────────────────────────────────────────
+  # Deploy to Production (Manual Approval)
+  # ─────────────────────────────────────────────
+  deploy-production:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: [validate, deploy-staging]
+    if: ${{ needs.validate.outputs.is-prerelease == 'false' }}
+    environment:
+      name: production
+      url: https://lwe.example.com
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN_PROD }}
+          role-session-name: lwe-deploy-production
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig
+        run: |
+          aws eks update-kubeconfig \
+            --name ${{ env.EKS_CLUSTER_PRODUCTION }} \
+            --region ${{ env.AWS_REGION }}
+
+      - name: Pre-deployment checks
+        run: |
+          echo "Running pre-deployment checks..."
+
+          # Verify all nodes are ready
+          NOT_READY=$(kubectl get nodes --no-headers | grep -v " Ready " | wc -l)
+          if [ "$NOT_READY" -gt 0 ]; then
+            echo "ERROR: ${NOT_READY} nodes are not ready"
+            exit 1
+          fi
+
+          # Verify namespace exists
+          kubectl get namespace ${{ env.K8S_NAMESPACE }}
+
+          echo "Pre-deployment checks passed!"
+
+      - name: Deploy to production
+        run: |
+          VERSION=${{ needs.validate.outputs.version }}
+
+          # Apply K8s manifests
+          kubectl apply -f k8s/namespace.yml
+          kubectl apply -f k8s/configmap.yml
+          kubectl apply -f k8s/
+
+          # Update image tags
+          kubectl set image deployment/frontend \
+            frontend=${{ env.REGISTRY_ECR }}/lwe-frontend:${VERSION} \
+            -n ${{ env.K8S_NAMESPACE }}
+
+          kubectl set image deployment/backend \
+            backend=${{ env.REGISTRY_ECR }}/lwe-backend:${VERSION} \
+            -n ${{ env.K8S_NAMESPACE }}
+
+          # Wait for rollouts
+          kubectl rollout status deployment/frontend \
+            -n ${{ env.K8S_NAMESPACE }} --timeout=600s
+
+          kubectl rollout status deployment/backend \
+            -n ${{ env.K8S_NAMESPACE }} --timeout=600s
+
+      - name: Run production smoke tests
+        run: |
+          PROD_URL="https://lwe.example.com"
+          API_URL="https://api.lwe.example.com"
+
+          echo "Testing frontend..."
+          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "${PROD_URL}" --max-time 30)
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "Frontend health check failed with HTTP ${HTTP_CODE}"
+            kubectl rollout undo deployment/frontend -n ${{ env.K8S_NAMESPACE }}
+            kubectl rollout undo deployment/backend -n ${{ env.K8S_NAMESPACE }}
+            exit 1
+          fi
+
+          echo "Testing backend health..."
+          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "${API_URL}/health" --max-time 30)
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "Backend health check failed with HTTP ${HTTP_CODE}"
+            kubectl rollout undo deployment/frontend -n ${{ env.K8S_NAMESPACE }}
+            kubectl rollout undo deployment/backend -n ${{ env.K8S_NAMESPACE }}
+            exit 1
+          fi
+
+          echo "All production smoke tests passed!"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.validate.outputs.version }}
+          name: Release v${{ needs.validate.outputs.version }}
+          generate_release_notes: true
+          make_latest: true
+
+      - name: Notify production deployment
+        if: always()
+        uses: slackapi/slack-github-action@v2.0.0
+        with:
+          webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
+          webhook-type: incoming-webhook
+          payload: |
+            {
+              "text": "Production Deployment: ${{ job.status }}",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*🚀 LWE Production Deployment*\n*Version:* v${{ needs.validate.outputs.version }}\n*Status:* ${{ job.status }}\n*Actor:* ${{ github.actor }}\n*URL:* https://lwe.example.com"
+                  }
+                }
+              ]
+            }
